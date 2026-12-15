@@ -28,19 +28,28 @@ function getShortcode(url) {
   return m ? m[1] : null;
 }
 
-// Netscape cookie file -> "a=b; c=d" header. Returns "" when there is no file.
-function cookieHeader(cookieFile) {
-  if (!cookieFile || !fs.existsSync(cookieFile)) return "";
-  try {
-    return fs
-      .readFileSync(cookieFile, "utf8")
-      .split(/\r?\n/)
+// Netscape cookie text -> "a=b; c=d" header.
+function netscapeToHeader(text) {
+  return String(text)
+    .split(/\r?\n/)
       .map((line) => line.replace(/^#HttpOnly_/, ""))
       .filter((line) => line && !line.startsWith("#"))
       .map((line) => line.split("\t"))
       .filter((p) => p.length >= 7 && /instagram\.com$/.test(p[0]))
-      .map((p) => `${p[5]}=${p[6]}`)
-      .join("; ");
+    .map((p) => `${p[5]}=${p[6]}`)
+    .join("; ");
+}
+
+// Cookie header from the INSTAGRAM_COOKIES variable (Netscape text, or a
+// plain "a=b; c=d" header), else from the cookie file. "" when neither exists.
+function cookieHeader(cookieFile) {
+  const env = process.env.INSTAGRAM_COOKIES;
+  if (env && env.trim()) {
+    return /\t/.test(env) ? netscapeToHeader(env) : env.trim();
+  }
+  if (!cookieFile || !fs.existsSync(cookieFile)) return "";
+  try {
+    return netscapeToHeader(fs.readFileSync(cookieFile, "utf8"));
   } catch {
     return "";
   }
@@ -294,4 +303,84 @@ async function getInstagramPost(url, cookieFile) {
   throw new Error("Could not read this Instagram post. It may be private or deleted.");
 }
 
-module.exports = { getInstagramPost, getShortcode, findMedia };
+// ---------- stories (need a logged-in cookie) ----------
+
+function storyTarget(url) {
+  const m = String(url).match(
+    /instagram\.com\/stories\/([A-Za-z0-9_.]+)(?:\/(\d+))?/i
+  );
+  return m ? { username: m[1], storyId: m[2] || null } : null;
+}
+
+function apiHeaders(cookies) {
+  const csrf = (cookies.match(/csrftoken=([^;]+)/) || [])[1] || "";
+  return {
+    "X-IG-App-ID": IG_APP_ID,
+    "X-CSRFToken": csrf,
+    "X-Requested-With": "XMLHttpRequest",
+    Referer: "https://www.instagram.com/",
+    Cookie: cookies,
+  };
+}
+
+async function apiJson(url, cookies) {
+  const { status, text } = await get(url, apiHeaders(cookies));
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* not JSON: usually the login page */
+  }
+  if (status === 401 || status === 403 || json?.require_login) {
+    throw new Error("Instagram login cookie is missing or expired.");
+  }
+  if (status !== 200 || !json) throw new Error(`Instagram answered ${status}.`);
+  return json;
+}
+
+// Returns the user's current stories, or the one story when the URL names it.
+async function getInstagramStories(url, cookieFile) {
+  const target = storyTarget(url);
+  if (!target) throw new Error("Not an Instagram story URL.");
+  const cookies = cookieHeader(cookieFile);
+  if (!/sessionid=/.test(cookies)) {
+    throw new Error("Stories need an Instagram login cookie (INSTAGRAM_COOKIES).");
+  }
+
+  const profile = await apiJson(
+    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(target.username)}`,
+    cookies
+  );
+  const userId = profile?.data?.user?.id;
+  if (!userId) throw new Error("Instagram user not found.");
+
+  const feed = await apiJson(
+    `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${userId}`,
+    cookies
+  );
+  const reel = feed?.reels?.[userId] || feed?.reels_media?.[0];
+  let media = reel?.items || [];
+  if (target.storyId) {
+    const one = media.filter((m) => String(m.pk) === target.storyId || String(m.id).startsWith(target.storyId));
+    if (one.length) media = one;
+  }
+  if (!media.length) throw new Error("This user has no active stories.");
+
+  const items = media.map((m) => fromV1(m).items[0]).filter((i) => i && i.url);
+  return {
+    items,
+    caption: "",
+    owner: target.username,
+    thumbnail: items[0]?.thumbnail || "",
+    like_count: 0,
+    source: "stories",
+  };
+}
+
+module.exports = {
+  getInstagramPost,
+  getInstagramStories,
+  getShortcode,
+  storyTarget,
+  findMedia,
+};

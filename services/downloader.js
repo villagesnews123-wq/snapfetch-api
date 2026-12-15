@@ -1,14 +1,31 @@
 const youtubedl = require("youtube-dl-exec");
 const fs = require("fs");
 const path = require("path");
-const { getInstagramPost, getShortcode } = require("./instagram");
+const {
+  getInstagramPost,
+  getInstagramStories,
+  getShortcode,
+  storyTarget,
+} = require("./instagram");
+const os = require("os");
+
+// A cookie file can also come from a <PLATFORM>_COOKIES variable (Netscape
+// cookies.txt text), so logins don't have to live in the repository.
+function cookieFileFromEnv(platform) {
+  const text = process.env[`${platform.toUpperCase()}_COOKIES`];
+  if (!text || !/\t/.test(text)) return null;
+  const file = path.join(os.tmpdir(), `snapfetch-${platform}-cookies.txt`);
+  fs.writeFileSync(file, text.endsWith("\n") ? text : text + "\n");
+  return file;
+}
 
 // Shape an Instagram photo / carousel result like the yt-dlp result, plus
 // `type` and `items` so a page can list every slide.
-function instagramResponse(post) {
+function instagramResponse(post, forceType) {
   const first = post.items[0];
   const type =
-    post.items.length > 1 ? "carousel" : first.type === "video" ? "video" : "image";
+    forceType ||
+    (post.items.length > 1 ? "carousel" : first.type === "video" ? "video" : "image");
   return {
     success: true,
     platform: "Instagram",
@@ -87,6 +104,24 @@ module.exports = async function downloadMedia(url) {
     cookieFile = COOKIE_FILES.pinterest;
   }
 
+  const platformName = isInstagram
+    ? "instagram"
+    : isFacebook
+    ? "facebook"
+    : isYoutube
+    ? "youtube"
+    : isTwitter
+    ? "twitter"
+    : isLinkedIn
+    ? "linkedin"
+    : isPinterest
+    ? "pinterest"
+    : null;
+  if (platformName) {
+    const envFile = cookieFileFromEnv(platformName);
+    if (envFile) cookieFile = envFile;
+  }
+
   console.log("");
   console.log("========================================");
   console.log(
@@ -141,6 +176,12 @@ module.exports = async function downloadMedia(url) {
   // Instagram posts (/p/) may be photos or carousels, which yt-dlp can't
   // return, so read them with the Instagram extractor first. Reels and IGTV
   // still go to yt-dlp, with the extractor as a fallback when it fails.
+  // Stories need a login, so they use the cookie and the Instagram API.
+  if (isInstagram && storyTarget(url)) {
+    const stories = await getInstagramStories(url, cookieFile);
+    return instagramResponse(stories, "story");
+  }
+
   const igPost = isInstagram && /\/p\//i.test(url) && getShortcode(url);
   if (igPost) {
     try {
