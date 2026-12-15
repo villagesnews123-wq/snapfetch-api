@@ -1,6 +1,56 @@
 const youtubedl = require("youtube-dl-exec");
 const fs = require("fs");
 const path = require("path");
+const { getInstagramPost, getShortcode } = require("./instagram");
+
+// Shape an Instagram photo / carousel result like the yt-dlp result, plus
+// `type` and `items` so a page can list every slide.
+function instagramResponse(post) {
+  const first = post.items[0];
+  const type =
+    post.items.length > 1 ? "carousel" : first.type === "video" ? "video" : "image";
+  return {
+    success: true,
+    platform: "Instagram",
+    type,
+    media_count: post.items.length,
+    title: post.caption ? post.caption.split("\n")[0].slice(0, 100) : `Instagram post by ${post.owner}`,
+    description: post.caption || "",
+    thumbnail: post.thumbnail || first.thumbnail || "",
+    duration: 0,
+    uploader: post.owner || "",
+    view_count: 0,
+    like_count: post.like_count || 0,
+    download: first.url,
+    items: post.items,
+    ...(post.partial ? { partial: true } : {}),
+    formats: [],
+  };
+}
+
+// yt-dlp gives a playlist for carousels that contain videos.
+function playlistResponse(metadata) {
+  const items = (metadata.entries || [])
+    .filter(Boolean)
+    .map((e) => {
+      const f =
+        (e.formats || []).find((x) => x.url && x.vcodec !== "none" && x.acodec !== "none") ||
+        (e.formats || []).find((x) => x.url && x.vcodec !== "none") ||
+        (e.url ? e : null);
+      return f
+        ? { type: "video", url: f.url, thumbnail: e.thumbnail || "", width: f.width || null, height: f.height || null }
+        : null;
+    })
+    .filter(Boolean);
+  if (!items.length) return null;
+  return instagramResponse({
+    items,
+    caption: metadata.description || "",
+    owner: metadata.uploader || "",
+    thumbnail: items[0].thumbnail,
+    like_count: metadata.like_count || 0,
+  });
+}
 
 module.exports = async function downloadMedia(url) {
   const APP_ROOT = process.cwd();
@@ -88,6 +138,19 @@ module.exports = async function downloadMedia(url) {
     options.cookies = cookieFile;
   }
 
+  // Instagram posts (/p/) may be photos or carousels, which yt-dlp can't
+  // return, so read them with the Instagram extractor first. Reels and IGTV
+  // still go to yt-dlp, with the extractor as a fallback when it fails.
+  const igPost = isInstagram && /\/p\//i.test(url) && getShortcode(url);
+  if (igPost) {
+    try {
+      const post = await getInstagramPost(url, cookieFile);
+      return instagramResponse(post);
+    } catch (err) {
+      console.log("Instagram extractor failed, trying yt-dlp:", err.message);
+    }
+  }
+
   console.log("Running yt-dlp...");
   console.log(options);
 
@@ -107,11 +170,24 @@ module.exports = async function downloadMedia(url) {
 
     console.log("==========================================");
 
+    if (isInstagram && !igPost && getShortcode(url)) {
+      try {
+        return instagramResponse(await getInstagramPost(url, cookieFile));
+      } catch (e) {
+        console.log("Instagram extractor fallback failed:", e.message);
+      }
+    }
+
     throw err;
   }
 
   if (!metadata) {
     throw new Error("Unable to fetch media.");
+  }
+
+  if (metadata._type === "playlist" && !metadata.formats) {
+    const r = playlistResponse(metadata);
+    if (r) return r;
   }
 
   const formats = metadata.formats || [];
@@ -139,6 +215,10 @@ module.exports = async function downloadMedia(url) {
 
     platform: metadata.extractor || "",
 
+    type: "video",
+
+    media_count: 1,
+
     title: metadata.title || "",
 
     description: metadata.description || "",
@@ -154,6 +234,16 @@ module.exports = async function downloadMedia(url) {
     like_count: metadata.like_count || 0,
 
     download: bestVideo.url,
+
+    items: [
+      {
+        type: "video",
+        url: bestVideo.url,
+        thumbnail: metadata.thumbnail || "",
+        width: bestVideo.width || null,
+        height: bestVideo.height || null,
+      },
+    ],
 
     formats: formats.map((f) => ({
       format_id: f.format_id,
