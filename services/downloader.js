@@ -196,11 +196,13 @@ module.exports = async function downloadMedia(url) {
   console.log(options);
 
   let metadata;
+  let ytError = null;
 
   try {
     metadata = await youtubedl(url, options);
     console.log("Metadata loaded successfully.");
   } catch (err) {
+    ytError = err;
     console.log("============== YT-DLP ERROR ==============");
 
     if (err.stdout) console.log(err.stdout);
@@ -211,6 +213,21 @@ module.exports = async function downloadMedia(url) {
 
     console.log("==========================================");
 
+    // An expired login cookie makes Instagram answer with a login page
+    // (yt-dlp: "Failed to parse JSON ... <!DOCTYPE"). Retry once without it.
+    const msg = String(err.stderr || err.message || "");
+    if (options.cookies && /<!DOCTYPE|login|rate-limit|Failed to parse JSON/i.test(msg)) {
+      console.log("Retrying yt-dlp without cookies...");
+      try {
+        const { cookies, ...noCookies } = options;
+        metadata = await youtubedl(url, noCookies);
+      } catch (e2) {
+        console.log("Retry without cookies failed:", String(e2.stderr || e2.message).slice(0, 300));
+      }
+    }
+  }
+
+  if (!metadata) {
     if (isInstagram && !igPost && getShortcode(url)) {
       try {
         return instagramResponse(await getInstagramPost(url, cookieFile));
@@ -219,11 +236,7 @@ module.exports = async function downloadMedia(url) {
       }
     }
 
-    throw err;
-  }
-
-  if (!metadata) {
-    throw new Error("Unable to fetch media.");
+    throw ytError || new Error("Unable to fetch media.");
   }
 
   if (metadata._type === "playlist" && !metadata.formats) {

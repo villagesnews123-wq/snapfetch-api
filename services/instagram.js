@@ -69,7 +69,11 @@ async function get(url, headers = {}, init = {}) {
       },
       signal: ctrl.signal,
     });
-    return { status: res.status, text: await res.text() };
+    const text = await res.text();
+    if (res.status !== 200) {
+      console.log(`Instagram ${res.status} ${url.split("?")[0]} -> ${res.url.split("?")[0]}`);
+    }
+    return { status: res.status, text };
   } finally {
     clearTimeout(t);
   }
@@ -231,6 +235,9 @@ async function viaEmbed(shortcode) {
     { Accept: "text/html" }
   );
   if (status !== 200) return null;
+  if (!/contextJSON|EmbeddedMediaImage/.test(text)) {
+    console.log(`Instagram embed: 200 but no post data (${text.length} bytes, login page: ${/not-logged-in|loginForm|\/accounts\/login/.test(text)})`);
+  }
 
   // Newer embeds carry the full post as an escaped JSON string ("gql_data").
   const ctx = text.match(/"contextJSON":"((?:[^"\\]|\\.)*)"/);
@@ -440,7 +447,10 @@ async function profileViaEmbed(username) {
   );
   if (status !== 200) return null;
   const ctx = text.match(/"contextJSON":"((?:[^"\\]|\\.)*)"/);
-  if (!ctx) return null;
+  if (!ctx) {
+    console.log(`Instagram profile embed: 200 but no contextJSON (${text.length} bytes)`);
+    return null;
+  }
   const c = JSON.parse(JSON.parse(`"${ctx[1]}"`))?.context;
   if (!c || !c.username) return null;
   return {
