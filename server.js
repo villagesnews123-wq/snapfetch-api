@@ -8,6 +8,7 @@ dotenv.config();
 
 const downloadRoute = require("./routes/download");
 const audioRoute = require("./routes/audioToText");
+const profileRoute = require("./routes/profile");
 
 const app = express();
 
@@ -35,6 +36,7 @@ app.get("/health", (req, res) => {
 // Routes
 app.use("/download", downloadRoute);
 app.use("/audio-to-text", audioRoute);
+app.use("/profile", profileRoute);
 
 // Static uploads
 app.use(
