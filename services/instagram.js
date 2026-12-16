@@ -377,7 +377,132 @@ async function getInstagramStories(url, cookieFile) {
   };
 }
 
+// ---------- profile viewer ----------
+
+function profileUsername(input) {
+  const s = String(input || "").trim();
+  const m = s.match(/instagram\.com\/([A-Za-z0-9_.]+)/i);
+  const name = (m ? m[1] : s).replace(/^@/, "");
+  if (!/^[A-Za-z0-9_.]{1,30}$/.test(name)) return null;
+  if (/^(p|reel|reels|tv|stories|explore|accounts)$/i.test(name)) return null;
+  return name.toLowerCase();
+}
+
+// One post card for the profile grid, from a GraphQL node.
+function postCard(n) {
+  const kids = n.edge_sidecar_to_children?.edges?.length || 0;
+  return {
+    shortcode: n.shortcode,
+    url: `https://www.instagram.com/p/${n.shortcode}/`,
+    type: kids ? "carousel" : n.is_video ? "video" : "image",
+    media_count: kids || 1,
+    thumbnail: n.display_url || n.thumbnail_src || "",
+    caption: n.edge_media_to_caption?.edges?.[0]?.node?.text || "",
+    taken_at: n.taken_at_timestamp || null,
+    like_count: n.edge_liked_by?.count ?? n.edge_media_preview_like?.count ?? null,
+    comment_count: n.edge_media_to_comment?.count ?? null,
+    view_count: n.video_view_count ?? null,
+  };
+}
+
+// Logged-in API: full profile with bio and 12 recent posts.
+async function profileViaApi(username, cookies) {
+  const json = await apiJson(
+    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+    cookies
+  );
+  const u = json?.data?.user;
+  if (!u) return null;
+  return {
+    username: u.username,
+    full_name: u.full_name || "",
+    biography: u.biography || "",
+    external_url: u.external_url || "",
+    profile_pic_url: u.profile_pic_url_hd || u.profile_pic_url || "",
+    is_verified: !!u.is_verified,
+    is_private: !!u.is_private,
+    followers: u.edge_followed_by?.count ?? null,
+    following: u.edge_follow?.count ?? null,
+    posts_count: u.edge_owner_to_timeline_media?.count ?? null,
+    has_story: null,
+    posts: u.is_private
+      ? []
+      : (u.edge_owner_to_timeline_media?.edges || []).map((e) => postCard(e.node)),
+    source: "api",
+  };
+}
+
+// Logged-out: the profile embed page has counts, picture and ~6 recent posts.
+async function profileViaEmbed(username) {
+  const { status, text } = await get(
+    `https://www.instagram.com/${username}/embed/`,
+    { Accept: "text/html" }
+  );
+  if (status !== 200) return null;
+  const ctx = text.match(/"contextJSON":"((?:[^"\\]|\\.)*)"/);
+  if (!ctx) return null;
+  const c = JSON.parse(JSON.parse(`"${ctx[1]}"`))?.context;
+  if (!c || !c.username) return null;
+  return {
+    username: c.username,
+    full_name: c.full_name || "",
+    biography: "",
+    external_url: "",
+    profile_pic_url: c.profile_pic_url || "",
+    is_verified: !!(c.is_verified || c.verified),
+    is_private: !c.graphql_media?.length && !!c.posts_count,
+    followers: c.followers_count ?? null,
+    following: null,
+    posts_count: c.posts_count ?? null,
+    has_story: c.has_public_story ?? null,
+    posts: (c.graphql_media || [])
+      .map((m) => m.shortcode_media || m.node || m)
+      .filter((n) => n && n.shortcode)
+      .map(postCard),
+    source: "embed",
+  };
+}
+
+// The profile page's description meta has the "following" count.
+async function followingFromPage(username) {
+  try {
+    const { status, text } = await get(`https://www.instagram.com/${username}/`, {
+      Accept: "text/html",
+    });
+    if (status !== 200) return null;
+    const d = (text.match(/<meta property="og:description" content="([^"]+)"/) || [])[1];
+    const m = d && unescapeHtml(d).match(/([\d.,]+[KMB]?) Following/i);
+    if (!m) return null;
+    const n = parseFloat(m[1].replace(/,/g, ""));
+    const mult = { K: 1e3, M: 1e6, B: 1e9 }[m[1].slice(-1).toUpperCase()] || 1;
+    return Math.round(n * mult);
+  } catch {
+    return null;
+  }
+}
+
+async function getInstagramProfile(input, cookieFile) {
+  const username = profileUsername(input);
+  if (!username) throw new Error("Enter an Instagram username or profile link.");
+  const cookies = cookieHeader(cookieFile);
+
+  if (/sessionid=/.test(cookies)) {
+    try {
+      const p = await profileViaApi(username, cookies);
+      if (p) return p;
+    } catch (err) {
+      console.log("Profile API failed, trying embed:", err.message);
+    }
+  }
+  const p = await profileViaEmbed(username);
+  if (!p) throw new Error("Profile not found, or Instagram blocked the request.");
+  if (p.following == null) p.following = await followingFromPage(username);
+  return p;
+}
+
 module.exports = {
+  getInstagramProfile,
+  profileUsername,
   getInstagramPost,
   getInstagramStories,
   getShortcode,
