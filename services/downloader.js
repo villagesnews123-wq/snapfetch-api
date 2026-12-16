@@ -13,9 +13,25 @@ const os = require("os");
 // cookies.txt text), so logins don't have to live in the repository.
 function cookieFileFromEnv(platform) {
   const text = process.env[`${platform.toUpperCase()}_COOKIES`];
-  if (!text || !/\t/.test(text)) return null;
+  if (!text || !text.trim()) return null;
+  let body = text;
+  if (!/\t/.test(text)) {
+    // "a=b; c=d" header -> Netscape lines (Instagram only; other sites need the file format)
+    if (platform !== "instagram") return null;
+    body =
+      "# Netscape HTTP Cookie File\n" +
+      text
+        .split(";")
+        .map((p) => p.trim())
+        .filter((p) => p.includes("="))
+        .map((p) => {
+          const i = p.indexOf("=");
+          return [".instagram.com", "TRUE", "/", "TRUE", "2147483647", p.slice(0, i).trim(), p.slice(i + 1).trim()].join("\t");
+        })
+        .join("\n");
+  }
   const file = path.join(os.tmpdir(), `snapfetch-${platform}-cookies.txt`);
-  fs.writeFileSync(file, text.endsWith("\n") ? text : text + "\n");
+  fs.writeFileSync(file, body.endsWith("\n") ? body : body + "\n");
   return file;
 }
 
@@ -45,25 +61,34 @@ function instagramResponse(post, forceType) {
   };
 }
 
-// yt-dlp gives a playlist for carousels that contain videos.
+// One media item from a yt-dlp entry: its best video, or for a photo (no
+// formats) its largest image.
+function ytItem(e) {
+  const formats = (e.formats || []).filter((x) => x.url && x.vcodec !== "none" && !/dash/i.test(x.format_id || ""));
+  const f =
+    formats.find((x) => x.acodec !== "none") ||
+    formats[0] ||
+    (e.formats || []).find((x) => x.url && x.vcodec !== "none");
+  const thumbs = (e.thumbnails || []).filter((t) => t.url);
+  const bestThumb = thumbs.slice().sort((a, b) => (b.width || 0) - (a.width || 0))[0];
+  const thumbnail = bestThumb?.url || e.thumbnail || "";
+  if (f) {
+    return { type: "video", url: f.url, thumbnail, width: f.width || null, height: f.height || null };
+  }
+  if (thumbnail) {
+    return { type: "image", url: thumbnail, thumbnail, width: bestThumb?.width || null, height: bestThumb?.height || null };
+  }
+  return null;
+}
+
+// yt-dlp gives a playlist for carousels.
 function playlistResponse(metadata) {
-  const items = (metadata.entries || [])
-    .filter(Boolean)
-    .map((e) => {
-      const f =
-        (e.formats || []).find((x) => x.url && x.vcodec !== "none" && x.acodec !== "none") ||
-        (e.formats || []).find((x) => x.url && x.vcodec !== "none") ||
-        (e.url ? e : null);
-      return f
-        ? { type: "video", url: f.url, thumbnail: e.thumbnail || "", width: f.width || null, height: f.height || null }
-        : null;
-    })
-    .filter(Boolean);
+  const items = (metadata.entries || []).filter(Boolean).map(ytItem).filter(Boolean);
   if (!items.length) return null;
   return instagramResponse({
     items,
     caption: metadata.description || "",
-    owner: metadata.uploader || "",
+    owner: metadata.channel || metadata.uploader || "",
     thumbnail: items[0].thumbnail,
     like_count: metadata.like_count || 0,
   });
@@ -173,24 +198,16 @@ module.exports = async function downloadMedia(url) {
     options.cookies = cookieFile;
   }
 
+  // Photo posts have no video formats; keep the data (images are in
+  // thumbnails) instead of failing with "There is no video in this post".
+  if (isInstagram) {
+    options.ignoreNoFormatsError = true;
+  }
+
   // Instagram posts (/p/) may be photos or carousels, which yt-dlp can't
   // return, so read them with the Instagram extractor first. Reels and IGTV
   // still go to yt-dlp, with the extractor as a fallback when it fails.
-  // Stories need a login, so they use the cookie and the Instagram API.
-  if (isInstagram && storyTarget(url)) {
-    const stories = await getInstagramStories(url, cookieFile);
-    return instagramResponse(stories, "story");
-  }
-
-  const igPost = isInstagram && /\/p\//i.test(url) && getShortcode(url);
-  if (igPost) {
-    try {
-      const post = await getInstagramPost(url, cookieFile);
-      return instagramResponse(post);
-    } catch (err) {
-      console.log("Instagram extractor failed, trying yt-dlp:", err.message);
-    }
-  }
+  const isStory = isInstagram && !!storyTarget(url);
 
   console.log("Running yt-dlp...");
   console.log(options);
@@ -216,7 +233,7 @@ module.exports = async function downloadMedia(url) {
     // An expired login cookie makes Instagram answer with a login page
     // (yt-dlp: "Failed to parse JSON ... <!DOCTYPE"). Retry once without it.
     const msg = String(err.stderr || err.message || "");
-    if (options.cookies && /<!DOCTYPE|login|rate-limit|Failed to parse JSON/i.test(msg)) {
+    if (options.cookies && /<!DOCTYPE|login|rate-limit|Failed to parse JSON|429|Too Many|40[13]/i.test(msg)) {
       console.log("Retrying yt-dlp without cookies...");
       try {
         const { cookies, ...noCookies } = options;
@@ -228,7 +245,13 @@ module.exports = async function downloadMedia(url) {
   }
 
   if (!metadata) {
-    if (isInstagram && !igPost && getShortcode(url)) {
+    if (isStory) {
+      try {
+        return instagramResponse(await getInstagramStories(url, cookieFile), "story");
+      } catch (e) {
+        console.log("Instagram story fallback failed:", e.message);
+      }
+    } else if (isInstagram && getShortcode(url)) {
       try {
         return instagramResponse(await getInstagramPost(url, cookieFile));
       } catch (e) {
@@ -241,7 +264,24 @@ module.exports = async function downloadMedia(url) {
 
   if (metadata._type === "playlist" && !metadata.formats) {
     const r = playlistResponse(metadata);
-    if (r) return r;
+    if (r) return isStory ? { ...r, type: "story" } : r;
+  }
+
+  // Instagram photo post: no formats, image in thumbnails.
+  if (isInstagram && !(metadata.formats || []).some((f) => f.url)) {
+    const item = ytItem(metadata);
+    if (item) {
+      return instagramResponse(
+        {
+          items: [item],
+          caption: metadata.description || "",
+          owner: metadata.channel || metadata.uploader || "",
+          thumbnail: item.thumbnail,
+          like_count: metadata.like_count || 0,
+        },
+        isStory ? "story" : undefined
+      );
+    }
   }
 
   const formats = metadata.formats || [];
@@ -269,7 +309,7 @@ module.exports = async function downloadMedia(url) {
 
     platform: metadata.extractor || "",
 
-    type: "video",
+    type: isStory ? "story" : "video",
 
     media_count: 1,
 

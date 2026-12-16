@@ -17,10 +17,11 @@ media URL, so older clients keep working.
 Plus `success`, `platform`, `title`, `description`, `thumbnail`, `duration`,
 `uploader`, `view_count`, `like_count`.
 
-Instagram `/p/` posts (photos and carousels) go through `services/instagram.js`
-first, which reads the public embed page. Reels, IGTV and all other platforms
-go through yt-dlp as before; for Instagram, the extractor is the fallback when
-yt-dlp fails.
+All Instagram URLs (reels, posts, carousels, stories) go through yt-dlp with
+`ignore_no_formats_error`, so photo posts and photo slides come back with their
+largest image instead of failing. `services/instagram.js` is the fallback when
+yt-dlp fails. (Instagram answers Railway's own requests with a bot "challenge"
+page, but yt-dlp's requests get through.)
 
 ## Stories and cookies
 
@@ -32,7 +33,8 @@ Cookies can come from Railway variables instead of the `cookies/` folder:
 `INSTAGRAM_COOKIES`, `FACEBOOK_COOKIES`, `TWITTER_COOKIES`, `LINKEDIN_COOKIES`,
 `PINTEREST_COOKIES`, `YOUTUBE_COOKIES`. Each holds the full Netscape
 `cookies.txt` text. A variable wins over the file. `INSTAGRAM_COOKIES` may also
-be a plain `sessionid=...; csrftoken=...` header for the photo/story extractor.
+be a plain `sessionid=...; csrftoken=...; ds_user_id=...` line; it is turned
+into a cookie file for yt-dlp.
 
 ## Profile viewer
 
