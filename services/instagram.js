@@ -197,6 +197,36 @@ async function viaGraphql(shortcode, cookies) {
   return node ? valid(fromGraphql(node)) : null;
 }
 
+// The embed's contextJSON, also when the page carries it one escape deeper
+// (\"contextJSON\":\"...\").
+function embedContext(text) {
+  const variants = [text];
+  if (text.includes('\\"contextJSON\\"')) {
+    variants.push(text.replace(/\\\\/g, "\u0000").replace(/\\"/g, '"').replace(/\u0000/g, "\\"));
+  }
+  for (const t of variants) {
+    const m = t.match(/"contextJSON":"((?:[^"\\]|\\.)*)"/);
+    if (!m) continue;
+    try {
+      return JSON.parse(JSON.parse(`"${m[1]}"`));
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
+}
+
+// What an unreadable page contains, for the Railway logs (no URLs).
+function describePage(text) {
+  const marks = ["contextJSON", "gql_data", "shortcode_media", "display_url", "image_versions2",
+    "EmbeddedMediaImage", "require_login", "not-logged-in", "/accounts/login", "challenge", "Restricted"]
+    .filter((k) => text.includes(k));
+  const title = (text.match(/<title[^>]*>([^<]{0,80})/) || [])[1] || "";
+  const at = text.search(/contextJSON|display_url/);
+  const near = at >= 0 ? text.slice(Math.max(0, at - 60), at + 60).replace(/https?:[^"\\\s]+/g, "<url>") : "";
+  return `${text.length} bytes, title="${title.trim()}", has=[${marks.join(",")}], near=${JSON.stringify(near)}`;
+}
+
 function jsonBlocks(html) {
   const out = [];
   const re = /<script type="application\/json"[^>]*>([\s\S]*?)<\/script>/g;
@@ -235,24 +265,19 @@ async function viaEmbed(shortcode) {
     { Accept: "text/html" }
   );
   if (status !== 200) return null;
-  if (!/contextJSON|EmbeddedMediaImage/.test(text)) {
-    console.log(`Instagram embed: 200 but no post data (${text.length} bytes, login page: ${/not-logged-in|loginForm|\/accounts\/login/.test(text)})`);
-  }
-
   // Newer embeds carry the full post as an escaped JSON string ("gql_data").
-  const ctx = text.match(/"contextJSON":"((?:[^"\\]|\\.)*)"/);
-  if (ctx) {
-    try {
-      const context = JSON.parse(JSON.parse(`"${ctx[1]}"`));
-      const r = valid(findMedia(context, shortcode));
-      if (r) return r;
-    } catch {
-      /* fall through */
-    }
+  const context = embedContext(text);
+  if (context) {
+    const r = valid(findMedia(context, shortcode));
+    if (r) return r;
   }
   for (const block of jsonBlocks(text)) {
     const r = valid(findMedia(block, shortcode));
     if (r) return r;
+  }
+
+  if (!/EmbeddedMediaImage/.test(text)) {
+    console.log(`Instagram embed unreadable: ${describePage(text)}`);
   }
 
   // Last resort: the single image shown in the embed (first slide only).
@@ -446,12 +471,8 @@ async function profileViaEmbed(username) {
     { Accept: "text/html" }
   );
   if (status !== 200) return null;
-  const ctx = text.match(/"contextJSON":"((?:[^"\\]|\\.)*)"/);
-  if (!ctx) {
-    console.log(`Instagram profile embed: 200 but no contextJSON (${text.length} bytes)`);
-    return null;
-  }
-  const c = JSON.parse(JSON.parse(`"${ctx[1]}"`))?.context;
+  const c = embedContext(text)?.context;
+  if (!c) console.log(`Instagram profile embed unreadable: ${describePage(text)}`);
   if (!c || !c.username) return null;
   return {
     username: c.username,
