@@ -61,6 +61,27 @@ function instagramResponse(post, forceType) {
   };
 }
 
+// Instagram CDN URLs describe the transform in their stp= parameter, e.g.
+// "c26.0.1387.1387a_dst-jpg_e35_s1080x1080" (c... = crop to square) or
+// "dst-jpg_e35_p1080x1080" (p... = fit inside, aspect kept). Prefer images
+// with no crop, then the largest.
+function stpOf(url) {
+  try {
+    return decodeURIComponent(new URL(url).searchParams.get("stp") || "");
+  } catch {
+    return "";
+  }
+}
+function isCropped(url) {
+  return /(^|_)c\d+\.\d+\.\d+\.\d+/.test(stpOf(url));
+}
+function imageScore(t) {
+  const stp = stpOf(t.url);
+  const m = stp.match(/[sp](\d+)x(\d+)/);
+  const area = (t.width && t.height ? t.width * t.height : 0) || (m ? +m[1] * +m[2] : 0) || (t.width || 0) * (t.width || 0);
+  return (isCropped(t.url) ? 0 : 1e9) + area;
+}
+
 // One media item from a yt-dlp entry: its best video, or for a photo (no
 // formats) its largest image.
 function ytItem(e) {
@@ -70,7 +91,8 @@ function ytItem(e) {
     formats[0] ||
     (e.formats || []).find((x) => x.url && x.vcodec !== "none");
   const thumbs = (e.thumbnails || []).filter((t) => t.url);
-  const bestThumb = thumbs.slice().sort((a, b) => (b.width || 0) - (a.width || 0))[0];
+  if (e.thumbnail && !thumbs.some((t) => t.url === e.thumbnail)) thumbs.push({ url: e.thumbnail });
+  const bestThumb = thumbs.slice().sort((a, b) => imageScore(b) - imageScore(a))[0];
   const thumbnail = bestThumb?.url || e.thumbnail || "";
   if (f) {
     return { type: "video", url: f.url, thumbnail, width: f.width || null, height: f.height || null };
