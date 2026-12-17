@@ -370,6 +370,89 @@ async function apiJson(url, cookies) {
   return json;
 }
 
+// ---------- logged-in lookups with fallbacks ----------
+// Instagram rate-limits the web endpoint (www.../web_profile_info) per IP,
+// so try the mobile-app API host and other routes before giving up.
+
+const MOBILE_UA =
+  "Instagram 361.0.0.46.88 Android (33/13; 420dpi; 1080x2340; samsung; SM-G991B; o1s; exynos2100; en_US; 674675155)";
+const MOBILE_APP_ID = "567067343352427";
+const userIdCache = new Map();
+
+function mobileHeaders(cookies) {
+  return {
+    "User-Agent": MOBILE_UA,
+    "X-IG-App-ID": MOBILE_APP_ID,
+    "X-IG-Capabilities": "3brTvw==",
+    "X-IG-Connection-Type": "WIFI",
+    Cookie: cookies,
+  };
+}
+
+async function tryJson(url, headers) {
+  const { status, text } = await get(url, headers);
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  if (status !== 200 || !json) {
+    console.log(`Instagram lookup ${status} ${url.split("?")[0]}`);
+    return null;
+  }
+  return json;
+}
+
+// Full user object (v1 shape or web shape) for a username, or null.
+async function lookupUser(username, cookies) {
+  const q = encodeURIComponent(username);
+  const routes = [
+    ["mobile web_profile_info", `https://i.instagram.com/api/v1/users/web_profile_info/?username=${q}`, mobileHeaders(cookies)],
+    ["mobile usernameinfo", `https://i.instagram.com/api/v1/users/${q}/usernameinfo/`, mobileHeaders(cookies)],
+    ["web web_profile_info", `https://www.instagram.com/api/v1/users/web_profile_info/?username=${q}`, apiHeaders(cookies)],
+  ];
+  for (const [name, url, headers] of routes) {
+    const json = await tryJson(url, headers);
+    const u = json?.data?.user || json?.user;
+    if (u && (u.id || u.pk)) {
+      console.log(`Instagram user lookup: ${name}`);
+      userIdCache.set(username, String(u.id || u.pk));
+      return u;
+    }
+  }
+  return null;
+}
+
+async function lookupUserId(username, cookies) {
+  if (userIdCache.has(username)) return userIdCache.get(username);
+  // topsearch only returns ids, but is a separate, lightly limited endpoint.
+  const u = await lookupUser(username, cookies);
+  if (u) return String(u.id || u.pk);
+  const s = await tryJson(
+    `https://www.instagram.com/web/search/topsearch/?query=${encodeURIComponent(username)}`,
+    apiHeaders(cookies)
+  );
+  const hit = (s?.users || []).map((x) => x.user).find((x) => x?.username?.toLowerCase() === username.toLowerCase());
+  if (hit?.pk || hit?.pk_id) {
+    userIdCache.set(username, String(hit.pk || hit.pk_id));
+    return userIdCache.get(username);
+  }
+  return null;
+}
+
+async function reelsMedia(userId, cookies) {
+  const routes = [
+    [`https://i.instagram.com/api/v1/feed/reels_media/?reel_ids=${userId}`, mobileHeaders(cookies)],
+    [`https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${userId}`, apiHeaders(cookies)],
+  ];
+  for (const [url, headers] of routes) {
+    const json = await tryJson(url, headers);
+    if (json) return json;
+  }
+  throw new Error("Instagram refused the story request (rate limit). Try again in a few minutes.");
+}
+
 // Returns the user's current stories, or the one story when the URL names it.
 async function getInstagramStories(url, cookieFile) {
   const target = storyTarget(url);
@@ -379,17 +462,10 @@ async function getInstagramStories(url, cookieFile) {
     throw new Error("Stories need an Instagram login cookie (INSTAGRAM_COOKIES).");
   }
 
-  const profile = await apiJson(
-    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(target.username)}`,
-    cookies
-  );
-  const userId = profile?.data?.user?.id;
-  if (!userId) throw new Error("Instagram user not found.");
+  const userId = await lookupUserId(target.username.toLowerCase(), cookies);
+  if (!userId) throw new Error("Instagram user not found, or Instagram is rate-limiting. Try again in a few minutes.");
 
-  const feed = await apiJson(
-    `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${userId}`,
-    cookies
-  );
+  const feed = await reelsMedia(userId, cookies);
   const reel = feed?.reels?.[userId] || feed?.reels_media?.[0];
   let media = reel?.items || [];
   if (target.storyId) {
@@ -439,27 +515,48 @@ function postCard(n) {
 
 // Logged-in API: full profile with bio and 12 recent posts.
 async function profileViaApi(username, cookies) {
-  const json = await apiJson(
-    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-    cookies
-  );
-  const u = json?.data?.user;
+  const u = await lookupUser(username, cookies);
   if (!u) return null;
+  const web = !!u.edge_followed_by;
+  let posts = [];
+  if (web) {
+    posts = (u.edge_owner_to_timeline_media?.edges || []).map((e) => postCard(e.node));
+  } else if (!u.is_private) {
+    // usernameinfo has no posts: fetch the 12 latest from the user feed.
+    const feed = await tryJson(
+      `https://i.instagram.com/api/v1/feed/user/${u.pk || u.id}/?count=12`,
+      mobileHeaders(cookies)
+    );
+    posts = (feed?.items || []).map((m) => {
+      const v = fromV1(m);
+      const kids = m.carousel_media?.length || 0;
+      return {
+        shortcode: m.code,
+        url: `https://www.instagram.com/p/${m.code}/`,
+        type: kids ? "carousel" : m.video_versions ? "video" : "image",
+        media_count: kids || 1,
+        thumbnail: v.items[0]?.thumbnail || "",
+        caption: m.caption?.text || "",
+        taken_at: m.taken_at || null,
+        like_count: m.like_count ?? null,
+        comment_count: m.comment_count ?? null,
+        view_count: m.play_count ?? m.view_count ?? null,
+      };
+    });
+  }
   return {
     username: u.username,
     full_name: u.full_name || "",
     biography: u.biography || "",
     external_url: u.external_url || "",
-    profile_pic_url: u.profile_pic_url_hd || u.profile_pic_url || "",
+    profile_pic_url: u.hd_profile_pic_url_info?.url || u.profile_pic_url_hd || u.profile_pic_url || "",
     is_verified: !!u.is_verified,
     is_private: !!u.is_private,
-    followers: u.edge_followed_by?.count ?? null,
-    following: u.edge_follow?.count ?? null,
-    posts_count: u.edge_owner_to_timeline_media?.count ?? null,
+    followers: u.edge_followed_by?.count ?? u.follower_count ?? null,
+    following: u.edge_follow?.count ?? u.following_count ?? null,
+    posts_count: u.edge_owner_to_timeline_media?.count ?? u.media_count ?? null,
     has_story: null,
-    posts: u.is_private
-      ? []
-      : (u.edge_owner_to_timeline_media?.edges || []).map((e) => postCard(e.node)),
+    posts: u.is_private ? [] : posts,
     source: "api",
   };
 }
