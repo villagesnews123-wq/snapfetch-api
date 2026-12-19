@@ -89,3 +89,9 @@ VP9/AV1, which older iPhones and some PCs can't play. Set
   Workers (`CF-Worker` header in `TRUSTED_WORKERS`, default
   `reelsvideo.in,twitterdownload.com,fhdmp4.com`) are not limited.
 * `PUBLIC_URL` (optional) sets the address used in `/merge` links.
+
+## MP3
+
+Facebook responses carry `mp3_url`, a link to `GET /mp3?a=<sound or video url>&name=`,
+which turns the sound into a 128 kbps MP3 with ffmpeg and streams it (same
+limits as `/merge`).

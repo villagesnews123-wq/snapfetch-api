@@ -84,6 +84,7 @@ app.get("/health", (req, res) => {
 // Routes
 app.use("/download", limiter(Number(process.env.RATE_LIMIT_PER_MIN || 10)), downloadRoute);
 app.use("/merge", limiter(Number(process.env.MERGE_LIMIT_PER_MIN || 5)), mergeRoute);
+app.use("/mp3", limiter(Number(process.env.MERGE_LIMIT_PER_MIN || 5)), mergeRoute.mp3);
 app.use("/audio-to-text", audioRoute);
 app.use("/profile", profileRoute);
 
