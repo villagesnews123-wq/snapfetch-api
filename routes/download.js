@@ -18,7 +18,11 @@ router.post("/", async (req, res) => {
 
     }
 
-    const result = await downloadMedia(url);
+    // Base address for links back to this server (used by /merge).
+    const proto = (req.get("x-forwarded-proto") || req.protocol || "https").split(",")[0];
+    const baseUrl = process.env.PUBLIC_URL || `${proto}://${req.get("host")}`;
+
+    const result = await downloadMedia(url, { baseUrl });
 
     return res.json(result);
 
