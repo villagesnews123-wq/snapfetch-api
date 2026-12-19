@@ -213,9 +213,19 @@ function facebookDownloads(metadata, mergeBase) {
   }
 
   out.sort((a, b) => b.height - a.height || Number(a.merged) - Number(b.merged));
+
+  // MP3: the sound track if there is one, else the smallest direct MP4.
+  const direct = out.filter((d) => !d.merged);
+  const soundSrc = audio ? audio.url : direct.length ? direct[direct.length - 1].url : null;
+  const mp3 =
+    mergeBase && soundSrc
+      ? `${mergeBase}/mp3?${new URLSearchParams({ a: soundSrc, name: `facebook-audio-${String(metadata.id || "video").replace(/[^\w-]/g, "")}.mp3` })}`
+      : null;
+
   return {
     downloads: out,
     audio: audio ? { ext: audio.ext || "m4a", url: audio.url } : null,
+    mp3_url: mp3,
   };
 }
 

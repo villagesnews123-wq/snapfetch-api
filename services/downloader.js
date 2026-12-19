@@ -392,6 +392,7 @@ module.exports = async function downloadMedia(url, opts = {}) {
     result.formats = annotateFormats(result.formats, fb.downloads);
     result.downloads = fb.downloads;
     result.audio = fb.audio;
+    result.mp3_url = fb.mp3_url;
     result.expires_at = linkExpiry(result.download);
     result.source_url = url;
     if (fb.downloads[0] && !fb.downloads[0].merged) {
