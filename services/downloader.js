@@ -389,7 +389,7 @@ module.exports = async function downloadMedia(url, opts = {}) {
   // qualities joined by /merge) in `downloads`. Other fields stay as before.
   if (isFacebook) {
     const fb = facebookDownloads(metadata, opts.baseUrl);
-    result.formats = annotateFormats(result.formats);
+    result.formats = annotateFormats(result.formats, fb.downloads);
     result.downloads = fb.downloads;
     result.audio = fb.audio;
     result.expires_at = linkExpiry(result.download);

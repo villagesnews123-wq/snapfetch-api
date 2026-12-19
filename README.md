@@ -75,6 +75,9 @@ Higher qualities only exist as picture-only files, so those entries have
 `merged: true` and point to `GET /merge?v=&a=&name=`, which joins picture and
 sound with ffmpeg (`-c copy`, no re-encoding) and streams the MP4. That stream
 uses Railway bandwidth. `MERGE_MAX_JOBS` (default 3) caps joins running at once.
+Only H.264 picture files are joined, because many Reels have 1080p only in
+VP9/AV1, which older iPhones and some PCs can't play. Set
+`FB_MERGE_ALL_CODECS=1` to offer those too.
 
 ## Access limits
 

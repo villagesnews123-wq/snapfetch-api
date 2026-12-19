@@ -120,12 +120,21 @@ function efgTag(url) {
   }
 }
 
-function progressiveHeight(f) {
-  if (f.height && f.width) return Math.min(f.width, f.height);
-  if (f.height) return f.height;
+// Facebook's own files ("hd"/"sd") come without a real height: yt-dlp puts
+// the number from vencode_tag ("...C3.1280.compressed_source"), which is the
+// WIDTH, into height. Use the "_720p" suffix when there is one, else find a
+// DASH file with the same width, else assume a 16:9 landscape video.
+const STD = { 3840: 2160, 2560: 1440, 1920: 1080, 1280: 720, 960: 540, 854: 480, 848: 480, 640: 360, 480: 270, 426: 240, 400: 225 };
+function progressiveHeight(f, dash = []) {
   const tag = efgTag(f.url) + " " + (f.url.match(/[?&]tag=([^&]+)/)?.[1] || "");
-  const m = tag.match(/\.(\d{3,4})\./) || tag.match(/_(\d{3,4})p/);
-  if (m) return +m[1];
+  const p = tag.match(/_(\d{3,4})p\b/);
+  if (p) return +p[1];
+  const w = +(tag.match(/\.C\d\.(\d{3,4})\./)?.[1] || f.width || 0);
+  if (w) {
+    const same = dash.find((d) => d.width === w && d.height);
+    if (same) return Math.min(same.width, same.height);
+    return STD[w] || Math.round((w * 9) / 16);
+  }
   return f.format_id === "hd" ? 720 : f.format_id === "sd" ? 360 : 0;
 }
 
@@ -147,8 +156,9 @@ function facebookDownloads(metadata, mergeBase) {
   const out = [];
   const seen = new Set();
 
+  const dash = formats.filter(isVideoOnly);
   for (const f of formats.filter(isMuxed)) {
-    const h = progressiveHeight(f);
+    const h = progressiveHeight(f, dash);
     const key = `p${h}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -174,6 +184,9 @@ function facebookDownloads(metadata, mergeBase) {
       const h = shortSide(f);
       if (!h || h <= bestDirect) continue;
       const cur = byHeight.get(h);
+      // VP9/AV1 files don't play on older iPhones and some PCs, so only
+      // H.264 is joined unless FB_MERGE_ALL_CODECS=1.
+      if (!isH264(f) && process.env.FB_MERGE_ALL_CODECS !== "1") continue;
       // Prefer H.264 (plays everywhere), then the higher bitrate.
       const better =
         !cur ||
@@ -204,15 +217,15 @@ function facebookDownloads(metadata, mergeBase) {
   };
 }
 
-// Extra details on the raw formats list (only adds fields).
-function annotateFormats(formats) {
+// Extra details on the raw formats list (only adds fields). `fixed` maps a
+// direct file URL to its real height from facebookDownloads.
+function annotateFormats(formats, downloads = []) {
+  const fixed = new Map(downloads.filter((d) => !d.merged).map((d) => [d.url, d.height]));
   return formats.map((f) => {
-    if (f.audio_only === undefined && /audio/i.test(String(f.quality || ""))) {
-      return { ...f, audio_only: true, video_only: false };
-    }
-    if (f.format_id === "hd" || f.format_id === "sd") {
-      const h = progressiveHeight(f);
-      return { ...f, quality: f.quality || h, height: f.height || h, audio_only: false, video_only: false };
+    if (/audio/i.test(String(f.quality || ""))) return { ...f, audio_only: true, video_only: false };
+    if (fixed.has(f.url)) {
+      const h = fixed.get(f.url);
+      return { ...f, quality: h, height: h, audio_only: false, video_only: false };
     }
     return { ...f, audio_only: false, video_only: f.has_audio === false };
   });
