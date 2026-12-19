@@ -133,6 +133,8 @@ function progressiveHeight(f, dash = []) {
   if (w) {
     const same = dash.find((d) => d.width === w && d.height);
     if (same) return Math.min(same.width, same.height);
+    // Vertical video (Reel): the width is already the short side.
+    if (dash.some((d) => d.width && d.height > d.width)) return w;
     return STD[w] || Math.round((w * 9) / 16);
   }
   return f.format_id === "hd" ? 720 : f.format_id === "sd" ? 360 : 0;
