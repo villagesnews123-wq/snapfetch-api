@@ -1,0 +1,238 @@
+// Facebook helpers: turn every Facebook link shape into one yt-dlp can read,
+// and turn yt-dlp's Facebook formats into a clean list of MP4s with sound.
+
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0 Safari/537.36";
+
+const FB_HOST = /(^|\.)(facebook\.com|fb\.com|fb\.watch|fb\.me)$/i;
+
+function isFacebookUrl(url) {
+  try {
+    return FB_HOST.test(new URL(url).hostname);
+  } catch {
+    return /facebook\.com|fb\.watch|fb\.com/i.test(String(url));
+  }
+}
+
+// Links that only redirect to the real video page.
+function isShortLink(u) {
+  return (
+    /(^|\.)fb\.watch$|(^|\.)fb\.me$|(^|\.)fb\.com$/i.test(u.hostname) ||
+    /^l\.facebook\.com$/i.test(u.hostname) ||
+    /^\/share\//i.test(u.pathname)
+  );
+}
+
+const KEEP_PARAMS = ["v", "story_fbid", "id", "video_id", "fbid"];
+
+// m./mbasic./web./mobile./business. -> www., drop tracking parameters.
+function normalize(raw) {
+  let u;
+  try {
+    u = new URL(String(raw).trim());
+  } catch {
+    return String(raw).trim();
+  }
+  if (/(^|\.)facebook\.com$/i.test(u.hostname)) {
+    u.hostname = "www.facebook.com";
+  }
+  u.protocol = "https:";
+  const qs = new URLSearchParams();
+  for (const k of KEEP_PARAMS) {
+    const v = u.searchParams.get(k);
+    if (v) qs.set(k, v);
+  }
+  u.search = qs.toString() ? `?${qs}` : "";
+  u.hash = "";
+  return u.toString();
+}
+
+// A login wall keeps the real address in ?next=.
+function unwrap(loc) {
+  try {
+    const u = new URL(loc);
+    if (/login/i.test(u.pathname) && u.searchParams.get("next")) return u.searchParams.get("next");
+    if (/^l\.facebook\.com$/i.test(u.hostname) && u.searchParams.get("u")) return u.searchParams.get("u");
+  } catch {}
+  return loc;
+}
+
+function fromHtml(html) {
+  const m =
+    html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)/i) ||
+    html.match(/<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)/i);
+  return m ? m[1].replace(/&amp;/g, "&") : null;
+}
+
+// fb.watch/xyz, facebook.com/share/v/xyz, /share/r/xyz, fb.com/... -> the
+// video page they point to. Falls back to the original link.
+async function resolveFacebookUrl(raw) {
+  let current;
+  try {
+    current = new URL(String(raw).trim());
+  } catch {
+    return String(raw).trim();
+  }
+  if (!isShortLink(current)) return normalize(current.toString());
+
+  let url = unwrap(current.toString());
+  for (let i = 0; i < 6; i++) {
+    let res;
+    try {
+      res = await fetch(url, {
+        redirect: "manual",
+        headers: { "User-Agent": UA, Accept: "text/html", "Accept-Language": "en-US,en;q=0.9" },
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (e) {
+      console.log("Facebook link resolve failed:", e.message);
+      break;
+    }
+    const loc = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && loc) {
+      url = unwrap(new URL(loc, url).toString());
+      if (!isShortLink(new URL(url))) break;
+      continue;
+    }
+    if (res.ok) {
+      const found = fromHtml(await res.text());
+      if (found) url = unwrap(found);
+    }
+    break;
+  }
+  const out = normalize(url);
+  console.log("Facebook link resolved:", raw, "->", out);
+  return out;
+}
+
+// ---------- formats ----------
+
+// Facebook puts details in the base64 "efg" URL parameter, e.g.
+// {"vencode_tag":"xpv_progressive.FACEBOOK..C3.720.dash_h264-basic-gen2_720p"}.
+function efgTag(url) {
+  try {
+    const e = new URL(url).searchParams.get("efg");
+    if (!e) return "";
+    const json = Buffer.from(e.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+    return JSON.parse(json).vencode_tag || "";
+  } catch {
+    return "";
+  }
+}
+
+function progressiveHeight(f) {
+  if (f.height && f.width) return Math.min(f.width, f.height);
+  if (f.height) return f.height;
+  const tag = efgTag(f.url) + " " + (f.url.match(/[?&]tag=([^&]+)/)?.[1] || "");
+  const m = tag.match(/\.(\d{3,4})\./) || tag.match(/_(\d{3,4})p/);
+  if (m) return +m[1];
+  return f.format_id === "hd" ? 720 : f.format_id === "sd" ? 360 : 0;
+}
+
+const isAudioOnly = (f) =>
+  !!f.url &&
+  ((f.vcodec === "none" && f.acodec !== "none") || /audio/i.test(f.format_note || "") || /^(m4a|aac|mp3|opus)$/i.test(f.ext || ""));
+const isVideoOnly = (f) => !!f.url && f.acodec === "none" && f.vcodec !== "none";
+const isMuxed = (f) => f.url && !isVideoOnly(f) && !isAudioOnly(f) && f.ext === "mp4";
+const shortSide = (f) => (f.width && f.height ? Math.min(f.width, f.height) : f.height || 0);
+const isH264 = (f) => /avc|h264/i.test(f.vcodec || "") || /h264/i.test(efgTag(f.url));
+const fileName = (id, q) => `facebook-video-${String(id || "video").replace(/[^\w-]/g, "")}-${q}.mp4`;
+
+// One clean list of MP4s that all have sound, best first:
+// - Facebook's own "hd"/"sd" files (already have sound, download directly);
+// - higher DASH qualities joined with the audio track by our /merge
+//   endpoint (only when mergeBase is given).
+function facebookDownloads(metadata, mergeBase) {
+  const formats = (metadata.formats || []).filter((f) => f.url && !/\.m3u8|\.mpd/i.test(f.url));
+  const out = [];
+  const seen = new Set();
+
+  for (const f of formats.filter(isMuxed)) {
+    const h = progressiveHeight(f);
+    const key = `p${h}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      quality: `${h}p`,
+      height: h,
+      ext: "mp4",
+      has_audio: true,
+      merged: false,
+      url: f.url,
+      filename: fileName(metadata.id, `${h}p`),
+    });
+  }
+
+  const bestDirect = Math.max(0, ...out.map((d) => d.height));
+  const audio = formats
+    .filter(isAudioOnly)
+    .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
+
+  if (mergeBase && audio) {
+    const byHeight = new Map();
+    for (const f of formats.filter(isVideoOnly)) {
+      const h = shortSide(f);
+      if (!h || h <= bestDirect) continue;
+      const cur = byHeight.get(h);
+      // Prefer H.264 (plays everywhere), then the higher bitrate.
+      const better =
+        !cur ||
+        (isH264(f) && !isH264(cur)) ||
+        (isH264(f) === isH264(cur) && (f.tbr || 0) > (cur.tbr || 0));
+      if (better) byHeight.set(h, f);
+    }
+    for (const [h, f] of byHeight) {
+      const name = fileName(metadata.id, `${h}p`);
+      const qs = new URLSearchParams({ v: f.url, a: audio.url, name });
+      out.push({
+        quality: `${h}p`,
+        height: h,
+        ext: "mp4",
+        has_audio: true,
+        merged: true,
+        vcodec: f.vcodec || "",
+        url: `${mergeBase}/merge?${qs}`,
+        filename: name,
+      });
+    }
+  }
+
+  out.sort((a, b) => b.height - a.height || Number(a.merged) - Number(b.merged));
+  return {
+    downloads: out,
+    audio: audio ? { ext: audio.ext || "m4a", url: audio.url } : null,
+  };
+}
+
+// Extra details on the raw formats list (only adds fields).
+function annotateFormats(formats) {
+  return formats.map((f) => {
+    if (f.audio_only === undefined && /audio/i.test(String(f.quality || ""))) {
+      return { ...f, audio_only: true, video_only: false };
+    }
+    if (f.format_id === "hd" || f.format_id === "sd") {
+      const h = progressiveHeight(f);
+      return { ...f, quality: f.quality || h, height: f.height || h, audio_only: false, video_only: false };
+    }
+    return { ...f, audio_only: false, video_only: f.has_audio === false };
+  });
+}
+
+// Expiry of a fbcdn link (the "oe" parameter is a hex Unix time).
+function linkExpiry(url) {
+  try {
+    const oe = new URL(url).searchParams.get("oe");
+    return oe ? new Date(parseInt(oe, 16) * 1000).toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
+module.exports = {
+  isFacebookUrl,
+  resolveFacebookUrl,
+  normalize,
+  facebookDownloads,
+  annotateFormats,
+  linkExpiry,
+};

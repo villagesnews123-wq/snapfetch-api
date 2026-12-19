@@ -52,3 +52,37 @@ posts, no biography, `has_story` known. With `INSTAGRAM_COOKIES` set it uses
 the logged-in API: 12 posts and the biography (`has_story` is then null). To
 download a post, send its `url` to `/download`; for stories send
 `https://www.instagram.com/stories/<username>/`.
+
+## Facebook
+
+Every Facebook link shape works: `/watch/?v=`, `/reel/`, `/<page>/videos/`,
+`m.`, `web.` and `mbasic.facebook.com`, `story.php`, and the short links
+`fb.watch/...`, `facebook.com/share/v/...` and `/share/r/...` (followed to the
+real video page first). Tracking parameters are removed.
+
+Facebook responses also carry:
+
+| field | meaning |
+|---|---|
+| `downloads` | MP4s that all have sound, best first: `[{quality: "1080p", height, ext, has_audio: true, merged, url, filename}]` |
+| `audio` | the sound-only track (`{ext, url}`), for MP3/M4A use |
+| `expires_at` | when Facebook's links stop working (usually 2 to 5 days) |
+| `source_url` | the cleaned link that was read |
+
+Facebook's own HD (usually 720p) and SD files have sound and download straight
+from `fbcdn.net` (cross-site downloads are allowed, with or without a referrer).
+Higher qualities only exist as picture-only files, so those entries have
+`merged: true` and point to `GET /merge?v=&a=&name=`, which joins picture and
+sound with ffmpeg (`-c copy`, no re-encoding) and streams the MP4. That stream
+uses Railway bandwidth. `MERGE_MAX_JOBS` (default 3) caps joins running at once.
+
+## Access limits
+
+* CORS: only our sites may call the API from a browser (fhdmp4.com,
+  twitterdownload.com, reelsvideo.in and their blogspot addresses). Add more in
+  `CORS_ORIGINS` (comma separated), or set `CORS_ORIGINS=*` to open it again.
+* Rate limit per visitor IP: `/download` 10 a minute (`RATE_LIMIT_PER_MIN`),
+  `/merge` 5 a minute (`MERGE_LIMIT_PER_MIN`). Requests from our Cloudflare
+  Workers (`CF-Worker` header in `TRUSTED_WORKERS`, default
+  `reelsvideo.in,twitterdownload.com,fhdmp4.com`) are not limited.
+* `PUBLIC_URL` (optional) sets the address used in `/merge` links.

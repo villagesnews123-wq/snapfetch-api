@@ -8,6 +8,13 @@ const {
   storyTarget,
 } = require("./instagram");
 const os = require("os");
+const {
+  isFacebookUrl,
+  resolveFacebookUrl,
+  facebookDownloads,
+  annotateFormats,
+  linkExpiry,
+} = require("./facebook");
 
 // A cookie file can also come from a <PLATFORM>_COOKIES variable (Netscape
 // cookies.txt text), so logins don't have to live in the repository.
@@ -116,8 +123,13 @@ function playlistResponse(metadata) {
   });
 }
 
-module.exports = async function downloadMedia(url) {
+module.exports = async function downloadMedia(url, opts = {}) {
   const APP_ROOT = process.cwd();
+
+  // fb.watch, /share/v/, /share/r/, m.facebook.com ... -> the real video page.
+  if (isFacebookUrl(url)) {
+    url = await resolveFacebookUrl(url);
+  }
 
   const COOKIE_FILES = {
     instagram: path.join(APP_ROOT, "cookies", "instagram.txt"),
@@ -129,7 +141,7 @@ module.exports = async function downloadMedia(url) {
   };
 
   const isInstagram = /instagram\.com|instagr\.am/i.test(url);
-  const isFacebook = /facebook\.com|fb\.watch/i.test(url);
+  const isFacebook = isFacebookUrl(url);
   const isYoutube = /youtube\.com|youtu\.be/i.test(url);
   const isTwitter = /twitter\.com|x\.com/i.test(url);
   const isLinkedIn = /linkedin\.com/i.test(url);
@@ -326,7 +338,7 @@ module.exports = async function downloadMedia(url) {
     throw new Error("No downloadable format found.");
   }
 
-  return {
+  const result = {
     success: true,
 
     platform: metadata.extractor || "",
@@ -372,4 +384,23 @@ module.exports = async function downloadMedia(url) {
       url: f.url,
     })),
   };
+
+  // Facebook: a clean list of MP4s with sound (HD/SD direct, plus higher
+  // qualities joined by /merge) in `downloads`. Other fields stay as before.
+  if (isFacebook) {
+    const fb = facebookDownloads(metadata, opts.baseUrl);
+    result.formats = annotateFormats(result.formats);
+    result.downloads = fb.downloads;
+    result.audio = fb.audio;
+    result.expires_at = linkExpiry(result.download);
+    result.source_url = url;
+    if (fb.downloads[0] && !fb.downloads[0].merged) {
+      result.download = fb.downloads[0].url;
+    } else {
+      const direct = fb.downloads.find((d) => !d.merged);
+      if (direct) result.download = direct.url;
+    }
+  }
+
+  return result;
 };
